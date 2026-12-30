@@ -2,11 +2,14 @@ package com.craxiom.networksurveyplus.vendor;
 
 import android.content.Context;
 
+import com.craxiom.networksurveyplus.CaptureStatus;
+import com.craxiom.networksurveyplus.Constants;
 import com.craxiom.networksurveyplus.GpsListener;
 import com.craxiom.networksurveyplus.QcdmMessageProcessor;
 import com.craxiom.networksurveyplus.parser.FrameParser;
 import com.craxiom.networksurveyplus.parser.QcdmFrameParser;
 import com.craxiom.networksurveyplus.processor.MessageProcessor;
+import com.craxiom.networksurveyplus.revealer.BaseRevealerRunnable;
 import com.craxiom.networksurveyplus.revealer.DiagRevealerRunnable;
 
 /**
@@ -30,13 +33,13 @@ public class QualcommModemVendor extends BaseModemVendor
     @Override
     public String[] getDevicePaths()
     {
-        return new String[]{"/dev/diag"};
+        return new String[]{Constants.QUALCOMM_DEVICE_PATH};
     }
 
     @Override
-    public Runnable createDaemonLauncher(Context context, String fifoPath)
+    public BaseRevealerRunnable createDaemonLauncher(Context context, String fifoPath, CaptureStatus captureStatus)
     {
-        return new DiagRevealerRunnable(context, fifoPath);
+        return new DiagRevealerRunnable(context, fifoPath, captureStatus);
     }
 
     @Override

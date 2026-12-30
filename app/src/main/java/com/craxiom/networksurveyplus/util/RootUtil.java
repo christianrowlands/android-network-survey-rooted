@@ -22,7 +22,7 @@ import java.io.IOException;
 /**
  * Responsible for validating that the phone has the 'su' binary on the PATH and that
  * we are able to use it to get root privileges. Additionally, this class validates
- * that the /dev/diag device is present and operational.
+ * that the modem diagnostic device is present and operational.
  * <p>
  * Some of the implementation in this class is based on this stack overflow page:
  * https://stackoverflow.com/questions/1101380/determine-if-running-on-a-rooted-device
@@ -31,9 +31,45 @@ import java.io.IOException;
  */
 public class RootUtil
 {
-    public static boolean isDeviceReadyForDiagReceiver()
+    /**
+     * The result of checking whether this app can read from the modem.
+     *
+     * @since 0.7.0
+     */
+    public enum DeviceAccess
     {
-        return isRootPrivGiven() && isDevDiagAvailable();
+        READY,
+        /**
+         * The "su" command is missing, or the user denied root to this app. Some root managers hide "su" from an app
+         * that has not been granted root, so the two cases can't be told apart.
+         */
+        NO_ROOT,
+        /**
+         * Root works, but the modem diagnostic device does not exist or can't be written to.
+         */
+        NO_DEVICE
+    }
+
+    /**
+     * Checks for root first, so that a denied root request is not mistaken for a missing modem device. This method
+     * blocks, so don't call it from the main thread.
+     *
+     * @param devicePath The absolute path to the modem diagnostic device.
+     * @since 0.7.0
+     */
+    public static DeviceAccess checkDeviceAccess(String devicePath)
+    {
+        if (!isRootPrivGiven()) return DeviceAccess.NO_ROOT;
+
+        try
+        {
+            final Process process = new ProcessBuilder("su", "-c", "test -e " + devicePath + " && test -w " + devicePath).start();
+            return process.waitFor() == 0 ? DeviceAccess.READY : DeviceAccess.NO_DEVICE;
+        } catch (Exception e)
+        {
+            Timber.e(e, "Could not check for the modem device %s", devicePath);
+            return DeviceAccess.NO_DEVICE;
+        }
     }
 
     /**
@@ -53,7 +89,12 @@ public class RootUtil
         final String pattern = executableName.replace(".", "[.]");
         try
         {
-            Process process = new ProcessBuilder("su", "-c", "pkill -f '" + pattern + "'").start();
+            // The helper needs a moment to end the modem session and restore the vendor service, so only force it if it
+            // is still there after two seconds.
+            final String command = "pkill -f '" + pattern + "' || exit 1; "
+                    + "for i in 1 2 3 4 5 6 7 8 9 10; do sleep 0.2; pgrep -f '" + pattern + "' > /dev/null || exit 0; done; "
+                    + "pkill -9 -f '" + pattern + "'; exit 0";
+            Process process = new ProcessBuilder("su", "-c", command).start();
             if (process.waitFor() == 0) Timber.i("Killed a leftover %s process", executableName);
         } catch (Exception e)
         {
@@ -96,37 +137,6 @@ public class RootUtil
             {
                 return true;
             }
-        }
-        return false;
-    }
-
-    private static boolean isDevDiagAvailable()
-    {
-        return isDevDiagReadable() && isDevDiagWritable();
-    }
-
-    private static boolean isDevDiagReadable()
-    {
-        try
-        {
-            Process process = new ProcessBuilder("su", "-c", "test -e /dev/diag").start();
-            return process.waitFor() == 0;
-        } catch (Exception e)
-        {
-            Timber.e("Reading /dev/diag ERROR: %s", e.getMessage());
-        }
-        return false;
-    }
-
-    private static boolean isDevDiagWritable()
-    {
-        try
-        {
-            Process process = new ProcessBuilder("su", "-c", "test -w /dev/diag").start();
-            return process.waitFor() == 0;
-        } catch (Exception e)
-        {
-            Timber.e("Writing to /dev/diag ERROR: %s", e.getMessage());
         }
         return false;
     }

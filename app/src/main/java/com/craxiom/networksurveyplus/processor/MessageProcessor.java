@@ -46,7 +46,7 @@ public interface MessageProcessor
     void onFrame(byte[] frame);
 
     /**
-     * @return True if there are active listeners (UI or log consumers)
+     * @return True if anything is consuming the messages. Status listeners do not count.
      */
     boolean isBeingUsed();
 }

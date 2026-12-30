@@ -9,6 +9,10 @@ public class ServiceStatusMessage
     public static final int SERVICE_LOCATION_MESSAGE = 1;
     public static final int SERVICE_RECORD_LOGGED_MESSAGE = 2;
     public static final int SERVICE_GPS_LOCATION_PROVIDER_STATUS = 3;
+    /**
+     * The data is a {@link CaptureStatus.State}.
+     */
+    public static final int SERVICE_CAPTURE_STATE = 4;
 
     /**
      * The message identifier.

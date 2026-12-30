@@ -56,6 +56,29 @@
 
 
                 <LinearLayout
+                    android:id="@+id/ll_modemStatus"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="horizontal">
+
+                    <TextView
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_marginBottom="5dp"
+                        android:layout_weight="1"
+                        android:text="@string/modem_status"
+                        android:textAppearance="@style/StatusText" />
+
+                    <TextView
+                        android:id="@+id/tv_modemStatus"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginBottom="5dp"
+                        android:textAppearance="@style/StatusText" />
+
+                </LinearLayout>
+
+                <LinearLayout
                     android:id="@+id/ll_recordCount"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"

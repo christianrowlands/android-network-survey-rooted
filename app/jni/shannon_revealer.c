@@ -27,8 +27,14 @@
 #include <string.h>
 #include <errno.h>
 #include <time.h>
+#include <sys/prctl.h>
 #include <sys/time.h>
+#include <sys/uio.h>
+#include <sys/wait.h>
+#include <poll.h>
 #include <endian.h>
+
+#include "dm_daemon.h"
 
 #include <android/log.h>
 #define LOG_TAG    "shannon_revealer"
@@ -45,8 +51,13 @@
 #define SHANNON_MIN_FRAME_SIZE 16  // start + 14-byte header + end
 
 // Buffer sizes
-#define BUFFER_SIZE 8192
-#define MAX_FRAME_SIZE 4096
+#define BUFFER_SIZE 65536
+#define MAX_FRAME_SIZE 8192
+#define FIFO_CAPACITY (1024 * 1024)
+
+// How long to wait for the app to open its end of the FIFO
+#define FIFO_OPEN_INTERVAL_US 100000
+#define FIFO_OPEN_ATTEMPTS 100
 
 // FIFO message types
 #define FIFO_MSG_TYPE_LOG 1
@@ -64,21 +75,20 @@
 
 // SDM control command definitions
 #define CONTROL_START 0x00
+#define CONTROL_STOP 0x02
 #define CHANGE_UPDATE_PERIOD_REQUEST 0x06
 #define COMMON_ITEM_SELECT_REQUEST 0x10
 #define LTE_ITEM_SELECT_REQUEST 0x20
 #define EDGE_ITEM_SELECT_REQUEST 0x30
 #define HSPA_ITEM_SELECT_REQUEST 0x40
 #define CDMA_ITEM_SELECT_REQUEST 0x44
-#define COMMON_ITEM_REFRESH_REQUEST 0x12
 #define LTE_ITEM_REFRESH_REQUEST 0x22
-#define EDGE_ITEM_REFRESH_REQUEST 0x32
-#define HSPA_ITEM_REFRESH_REQUEST 0x42
-#define CDMA_ITEM_REFRESH_REQUEST 0x46
-#define TRACE_STOP_REQUEST 0x52
-#define ILM_STOP_REQUEST 0x72
-#define TRIGGER_TABLE_REQUEST 0xC0
-#define TCPIP_DUMP_REQUEST 0x90
+
+// The modem answers a start command that has any other key, and even reports success, but it never sends any data
+static const uint8_t SESSION_KEY[] = {0x34, 0xDC, 0x12, 0xFE, 0x00, 0x00, 0x00, 0xC0};
+
+#define COMMAND_INTERVAL_US 30000
+#define START_DELAY_US 100000
 
 #define MAX_SDM_PACKET_SIZE 256
 
@@ -89,29 +99,13 @@ typedef struct {
     size_t pos;     // Current read position
 } ReadBuffer;
 
-// Global file descriptors for signal handler
-static int g_device_fd = -1;
-static int g_fifo_fd = -1;
 static volatile sig_atomic_t g_shutdown = 0;
 
-// Statistics for initialization
-static unsigned long g_init_success_count = 0;
-static unsigned long g_init_failure_count = 0;
-static double g_last_init_time_ms = 0.0;
-
-/*
- * Signal handler for graceful shutdown
- */
 static void
 signal_handler(int signo)
 {
-    if (signo == SIGINT || signo == SIGTERM) {
-        LOGI("Received signal %d, shutting down gracefully", signo);
-        g_shutdown = 1;
-    } else if (signo == SIGPIPE) {
-        LOGW("Received SIGPIPE (FIFO reader disconnected)");
-        // Don't shutdown, just log it
-    }
+    (void) signo;
+    g_shutdown = 1;
 }
 
 /*
@@ -244,240 +238,42 @@ send_control_command(int fd, uint8_t group, uint8_t command,
     return 0;
 }
 
+typedef struct {
+    uint8_t command;
+    uint8_t value;
+} ItemCommand;
+
 /*
- * Initialize Shannon modem diagnostic mode
- * Sends the 9-step initialization sequence
+ * Start a diagnostic session and ask for the LTE messages.
+ *
+ * Selections outlive a session, so everything that is not wanted has to be turned off.
  *
  * @param fd File descriptor for /dev/umts_dm0 (must be O_RDWR)
- * @return 0 on success, -1 on error
+ * @return 0 on success, -1 on error. Success only means that the commands were sent.
  */
 static int
-initialize_shannon_modem(int fd)
+start_session(int fd)
 {
-    struct timeval start_time, end_time;
-    gettimeofday(&start_time, NULL);
-
-    LOGI("=== Starting Shannon modem initialization ===");
-
-    // Step 1: CONTROL_START with magic 0x41414141
-    LOGI("Init step 1/9: Sending CONTROL_START");
-    uint8_t start_payload[] = {0x41, 0x41, 0x41, 0x41};  // Magic value
-    if (send_control_command(fd, 0x00, CONTROL_START, start_payload, sizeof(start_payload)) < 0) {
-        LOGE("Init step 1/9: FAILED");
-        return -1;
-    }
-    LOGI("Init step 1/9: OK");
-    usleep(100000);  // 100ms delay
-
-    // Step 2: CHANGE_UPDATE_PERIOD_REQUEST with period=5
-    LOGI("Init step 2/9: Setting update period to 5");
-    uint8_t period_payload[] = {0x05};
-    if (send_control_command(fd, 0x00, CHANGE_UPDATE_PERIOD_REQUEST,
-                            period_payload, sizeof(period_payload)) < 0) {
-        LOGE("Init step 2/9: FAILED");
-        return -1;
-    }
-    LOGI("Init step 2/9: OK");
-    usleep(100000);
-
-    // Step 3: Deselect all items (0x00 = deselect all)
-    LOGI("Init step 3/9: Deselecting all items");
-    uint8_t deselect_payload[] = {0x00};
-
-    if (send_control_command(fd, 0x00, COMMON_ITEM_SELECT_REQUEST,
-                            deselect_payload, sizeof(deselect_payload)) < 0) {
-        LOGE("Init step 3/9: FAILED at COMMON_ITEM_SELECT");
-        return -1;
-    }
-    usleep(50000);
-
-    if (send_control_command(fd, 0x00, LTE_ITEM_SELECT_REQUEST,
-                            deselect_payload, sizeof(deselect_payload)) < 0) {
-        LOGE("Init step 3/9: FAILED at LTE_ITEM_SELECT");
-        return -1;
-    }
-    usleep(50000);
-
-    if (send_control_command(fd, 0x00, EDGE_ITEM_SELECT_REQUEST,
-                            deselect_payload, sizeof(deselect_payload)) < 0) {
-        LOGE("Init step 3/9: FAILED at EDGE_ITEM_SELECT");
-        return -1;
-    }
-    usleep(50000);
-
-    if (send_control_command(fd, 0x00, HSPA_ITEM_SELECT_REQUEST,
-                            deselect_payload, sizeof(deselect_payload)) < 0) {
-        LOGE("Init step 3/9: FAILED at HSPA_ITEM_SELECT");
-        return -1;
-    }
-    usleep(50000);
-
-    if (send_control_command(fd, 0x00, CDMA_ITEM_SELECT_REQUEST,
-                            deselect_payload, sizeof(deselect_payload)) < 0) {
-        LOGE("Init step 3/9: FAILED at CDMA_ITEM_SELECT");
-        return -1;
-    }
-    LOGI("Init step 3/9: OK");
-    usleep(100000);
-
-    // Step 4: Enable all items (0xFF = select all)
-    LOGI("Init step 4/9: Enabling all items");
-    uint8_t select_all_payload[] = {0xFF};
-
-    if (send_control_command(fd, 0x00, COMMON_ITEM_SELECT_REQUEST,
-                            select_all_payload, sizeof(select_all_payload)) < 0) {
-        LOGE("Init step 4/9: FAILED at COMMON_ITEM_SELECT");
-        return -1;
-    }
-    usleep(50000);
-
-    if (send_control_command(fd, 0x00, LTE_ITEM_SELECT_REQUEST,
-                            select_all_payload, sizeof(select_all_payload)) < 0) {
-        LOGE("Init step 4/9: FAILED at LTE_ITEM_SELECT");
-        return -1;
-    }
-    usleep(50000);
-
-    if (send_control_command(fd, 0x00, EDGE_ITEM_SELECT_REQUEST,
-                            select_all_payload, sizeof(select_all_payload)) < 0) {
-        LOGE("Init step 4/9: FAILED at EDGE_ITEM_SELECT");
-        return -1;
-    }
-    usleep(50000);
-
-    if (send_control_command(fd, 0x00, HSPA_ITEM_SELECT_REQUEST,
-                            select_all_payload, sizeof(select_all_payload)) < 0) {
-        LOGE("Init step 4/9: FAILED at HSPA_ITEM_SELECT");
-        return -1;
-    }
-    usleep(50000);
-
-    if (send_control_command(fd, 0x00, CDMA_ITEM_SELECT_REQUEST,
-                            select_all_payload, sizeof(select_all_payload)) < 0) {
-        LOGE("Init step 4/9: FAILED at CDMA_ITEM_SELECT");
-        return -1;
-    }
-    LOGI("Init step 4/9: OK");
-    usleep(100000);
-
-    // Step 5: Refresh all items
-    LOGI("Init step 5/9: Refreshing all items");
-    uint8_t refresh_payload[] = {0xFF};
-
-    if (send_control_command(fd, 0x00, COMMON_ITEM_REFRESH_REQUEST,
-                            refresh_payload, sizeof(refresh_payload)) < 0) {
-        LOGE("Init step 5/9: FAILED at COMMON_ITEM_REFRESH");
-        return -1;
-    }
-    usleep(50000);
-
-    if (send_control_command(fd, 0x00, LTE_ITEM_REFRESH_REQUEST,
-                            refresh_payload, sizeof(refresh_payload)) < 0) {
-        LOGE("Init step 5/9: FAILED at LTE_ITEM_REFRESH");
-        return -1;
-    }
-    usleep(50000);
-
-    if (send_control_command(fd, 0x00, EDGE_ITEM_REFRESH_REQUEST,
-                            refresh_payload, sizeof(refresh_payload)) < 0) {
-        LOGE("Init step 5/9: FAILED at EDGE_ITEM_REFRESH");
-        return -1;
-    }
-    usleep(50000);
-
-    if (send_control_command(fd, 0x00, HSPA_ITEM_REFRESH_REQUEST,
-                            refresh_payload, sizeof(refresh_payload)) < 0) {
-        LOGE("Init step 5/9: FAILED at HSPA_ITEM_REFRESH");
-        return -1;
-    }
-    usleep(50000);
-
-    if (send_control_command(fd, 0x00, CDMA_ITEM_REFRESH_REQUEST,
-                            refresh_payload, sizeof(refresh_payload)) < 0) {
-        LOGE("Init step 5/9: FAILED at CDMA_ITEM_REFRESH");
-        return -1;
-    }
-    LOGI("Init step 5/9: OK");
-    usleep(100000);
-
-    // Step 6: Stop TRACE (not needed for most use cases)
-    LOGI("Init step 6/9: Stopping TRACE");
-    uint8_t trace_payload_1[] = {0x01};
-    uint8_t trace_payload_2[] = {0x02};
-
-    if (send_control_command(fd, 0x00, TRACE_STOP_REQUEST,
-                            trace_payload_1, sizeof(trace_payload_1)) < 0) {
-        LOGE("Init step 6/9: FAILED at TRACE_STOP (1)");
-        return -1;
-    }
-    usleep(50000);
-
-    if (send_control_command(fd, 0x00, TRACE_STOP_REQUEST,
-                            trace_payload_2, sizeof(trace_payload_2)) < 0) {
-        LOGE("Init step 6/9: FAILED at TRACE_STOP (2)");
-        return -1;
-    }
-    usleep(50000);
-
-    // Send again
-    if (send_control_command(fd, 0x00, TRACE_STOP_REQUEST,
-                            trace_payload_1, sizeof(trace_payload_1)) < 0) {
-        LOGE("Init step 6/9: FAILED at TRACE_STOP (3)");
-        return -1;
-    }
-    usleep(50000);
-
-    if (send_control_command(fd, 0x00, TRACE_STOP_REQUEST,
-                            trace_payload_2, sizeof(trace_payload_2)) < 0) {
-        LOGE("Init step 6/9: FAILED at TRACE_STOP (4)");
-        return -1;
-    }
-    LOGI("Init step 6/9: OK");
-    usleep(100000);
-
-    // Step 7: Stop ILM
-    LOGI("Init step 7/9: Stopping ILM");
-    if (send_control_command(fd, 0x00, ILM_STOP_REQUEST, NULL, 0) < 0) {
-        LOGE("Init step 7/9: FAILED");
-        return -1;
-    }
-    LOGI("Init step 7/9: OK");
-    usleep(100000);
-
-    // Step 8: Request trigger table
-    LOGI("Init step 8/9: Requesting trigger table");
-    if (send_control_command(fd, 0x00, TRIGGER_TABLE_REQUEST, NULL, 0) < 0) {
-        LOGE("Init step 8/9: FAILED");
-        return -1;
-    }
-    LOGI("Init step 8/9: OK");
-    usleep(100000);
-
-    // Step 9: Enable TCP/IP dump
-    LOGI("Init step 9/9: Enabling TCP/IP dump");
-    uint8_t tcpip_payload[] = {
-        0xDC, 0x05,  // MTU RX = 1500 (little-endian)
-        0xDC, 0x05   // MTU TX = 1500 (little-endian)
+    static const ItemCommand commands[] = {
+        {CHANGE_UPDATE_PERIOD_REQUEST, 0x05},
+        {COMMON_ITEM_SELECT_REQUEST, 0x00},
+        {LTE_ITEM_SELECT_REQUEST, 0x00},
+        {EDGE_ITEM_SELECT_REQUEST, 0x00},
+        {HSPA_ITEM_SELECT_REQUEST, 0x00},
+        {CDMA_ITEM_SELECT_REQUEST, 0x00},
+        {LTE_ITEM_SELECT_REQUEST, 0xFF},
+        {LTE_ITEM_REFRESH_REQUEST, 0xFF},
     };
-    if (send_control_command(fd, 0x00, TCPIP_DUMP_REQUEST,
-                            tcpip_payload, sizeof(tcpip_payload)) < 0) {
-        LOGE("Init step 9/9: FAILED");
-        return -1;
+
+    if (send_control_command(fd, 0x00, CONTROL_START, SESSION_KEY, sizeof(SESSION_KEY)) < 0) return -1;
+    usleep(START_DELAY_US);
+
+    for (size_t i = 0; i < sizeof(commands) / sizeof(commands[0]); i++) {
+        if (send_control_command(fd, 0x00, commands[i].command, &commands[i].value, 1) < 0) return -1;
+        usleep(COMMAND_INTERVAL_US);
     }
-    LOGI("Init step 9/9: OK");
 
-    // Calculate initialization time
-    gettimeofday(&end_time, NULL);
-    double elapsed_ms = ((end_time.tv_sec - start_time.tv_sec) * 1000.0) +
-                       ((end_time.tv_usec - start_time.tv_usec) / 1000.0);
-    g_last_init_time_ms = elapsed_ms;
-
-    LOGI("=== Modem initialization complete (took %.1f ms) ===", elapsed_ms);
-
-    // Wait for modem to start sending data
-    LOGI("Waiting 1 second for modem to start sending data...");
-    sleep(1);
-
+    LOGI("Started the diagnostic session");
     return 0;
 }
 
@@ -494,7 +290,7 @@ open_shannon_device(const char *device_path)
     LOGI("Opening Shannon device: %s", device_path);
 
     // Use O_RDWR to allow writing initialization commands
-    int fd = open(device_path, O_RDWR | O_NONBLOCK);
+    int fd = open(device_path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) {
         LOGE("Failed to open %s: %s", device_path, strerror(errno));
         return -1;
@@ -682,290 +478,222 @@ extract_next_frame(ReadBuffer *rb, uint8_t *frame_out, size_t *frame_len_out)
 }
 
 /*
- * Write log message to FIFO in DiagRevealer format
- * Returns 0 on success, -1 on failure
+ * Write one message to the FIFO. The message is sent in a single call, which keeps the parts together and is much
+ * faster than one call per field.
+ *
+ * Returns 0 on success, -1 if the app closed its end of the FIFO
  */
 static int
-write_to_fifo(int fifo_fd, const uint8_t *frame, size_t frame_len)
+write_message(int fifo_fd, uint16_t type, const void *prefix, size_t prefix_len, const void *body, size_t body_len)
 {
-    // Calculate total message length (timestamp + frame)
-    uint16_t msg_length = 8 + frame_len;
+    uint16_t header[2] = {htole16(type), htole16((uint16_t) (prefix_len + body_len))};
+    struct iovec parts[] = {
+        {header, sizeof(header)},
+        {(void *) prefix, prefix_len},
+        {(void *) body, body_len},
+    };
+    size_t part = 0;
 
-    // Prepare header
-    uint16_t msg_type = htole16(FIFO_MSG_TYPE_LOG);
-    uint16_t msg_length_le = htole16(msg_length);
+    while (part < 3) {
+        ssize_t written = writev(fifo_fd, parts + part, (int) (3 - part));
+        if (written < 0) {
+            // A shutdown can't be handled here, because stopping partway would leave a broken message in the FIFO
+            if (errno == EINTR) continue;
+            LOGW("The app closed the FIFO: %s", strerror(errno));
+            return -1;
+        }
 
-    // Get current timestamp
+        // A message that is larger than PIPE_BUF can be written in pieces
+        while (part < 3 && (size_t) written >= parts[part].iov_len) written -= (ssize_t) parts[part++].iov_len;
+        if (part < 3) {
+            parts[part].iov_base = (uint8_t *) parts[part].iov_base + written;
+            parts[part].iov_len -= (size_t) written;
+        }
+    }
+
+    return 0;
+}
+
+static int
+write_frame(int fifo_fd, const uint8_t *frame, size_t frame_len)
+{
     double timestamp = get_posix_timestamp();
-
-    // Write message type
-    ssize_t ret = write(fifo_fd, &msg_type, sizeof(uint16_t));
-    if (ret != sizeof(uint16_t)) {
-        LOGE("Failed to write message type to FIFO: %s", strerror(errno));
-        return -1;
-    }
-
-    // Write message length
-    ret = write(fifo_fd, &msg_length_le, sizeof(uint16_t));
-    if (ret != sizeof(uint16_t)) {
-        LOGE("Failed to write message length to FIFO: %s", strerror(errno));
-        return -1;
-    }
-
-    // Write timestamp
-    ret = write(fifo_fd, &timestamp, sizeof(double));
-    if (ret != sizeof(double)) {
-        LOGE("Failed to write timestamp to FIFO: %s", strerror(errno));
-        return -1;
-    }
-
-    // Write frame (including delimiters)
-    ret = write(fifo_fd, frame, frame_len);
-    if (ret != (ssize_t)frame_len) {
-        LOGE("Failed to write frame to FIFO: %s", strerror(errno));
-        return -1;
-    }
-
-    return 0;
+    return write_message(fifo_fd, FIFO_MSG_TYPE_LOG, &timestamp, sizeof(timestamp), frame, frame_len);
 }
 
 /*
- * Write START_LOG_FILE message to FIFO
+ * Open the FIFO for writing. The app might be gone already, so this does not wait forever.
  */
 static int
-write_fifo_start_message(int fifo_fd, const char *filename)
+open_fifo(const char *fifo_path)
 {
-    uint16_t msg_type = htole16(FIFO_MSG_TYPE_START_LOG_FILE);
-    uint16_t msg_length = htole16(strlen(filename));
-
-    if (write(fifo_fd, &msg_type, sizeof(uint16_t)) != sizeof(uint16_t)) {
-        LOGE("Failed to write START message type: %s", strerror(errno));
-        return -1;
+    for (int i = 0; i < FIFO_OPEN_ATTEMPTS && !g_shutdown; i++) {
+        int fd = open(fifo_path, O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+        if (fd >= 0) {
+            // From here on, wait for the app to catch up instead of dropping messages
+            fcntl(fd, F_SETFL, 0);
+            // A larger FIFO keeps the port drained while the app is busy. The default size also works.
+            if (fcntl(fd, F_SETPIPE_SZ, FIFO_CAPACITY) < 0) LOGW("Could not enlarge the FIFO: %s", strerror(errno));
+            return fd;
+        }
+        if (errno != ENXIO) {
+            LOGE("Failed to open FIFO %s: %s", fifo_path, strerror(errno));
+            return -1;
+        }
+        usleep(FIFO_OPEN_INTERVAL_US);
     }
 
-    if (write(fifo_fd, &msg_length, sizeof(uint16_t)) != sizeof(uint16_t)) {
-        LOGE("Failed to write START message length: %s", strerror(errno));
-        return -1;
-    }
-
-    if (write(fifo_fd, filename, strlen(filename)) != (ssize_t)strlen(filename)) {
-        LOGE("Failed to write START filename: %s", strerror(errno));
-        return -1;
-    }
-
-    LOGI("Sent START_LOG_FILE: %s", filename);
-    return 0;
+    LOGE("The app did not open the FIFO");
+    return -1;
 }
 
 /*
- * Write END_LOG_FILE message to FIFO
+ * Copy frames from the modem to the FIFO until told to stop, or until the app closes the FIFO.
  */
 static int
-write_fifo_end_message(int fifo_fd, const char *filename)
+copy_frames(int device_fd, int fifo_fd)
 {
-    uint16_t msg_type = htole16(FIFO_MSG_TYPE_END_LOG_FILE);
-    uint16_t msg_length = htole16(strlen(filename));
+    static ReadBuffer rb;
+    static uint8_t frame[MAX_FRAME_SIZE];
+    unsigned long frame_count = 0;
+    unsigned long skipped_count = 0;
+    int last_stamp = -1;
+    time_t last_stats_time = time(NULL);
+    int ret = 0;
 
-    if (write(fifo_fd, &msg_type, sizeof(uint16_t)) != sizeof(uint16_t)) {
-        LOGE("Failed to write END message type: %s", strerror(errno));
-        return -1;
+    while (!g_shutdown) {
+        // POLLERR is always reported, and on the FIFO it means that the app is gone, even when there is no modem data
+        struct pollfd fds[] = {{device_fd, POLLIN, 0}, {fifo_fd, 0, 0}};
+        if (poll(fds, 2, 1000) < 0 && errno != EINTR) {
+            LOGE("Could not wait for modem data: %s", strerror(errno));
+            ret = -1;
+            break;
+        }
+        if (fds[1].revents & (POLLERR | POLLHUP)) {
+            LOGI("The app closed the FIFO");
+            break;
+        }
+
+        ssize_t n = read_and_buffer(device_fd, &rb);
+        if (n < 0) {
+            ret = -1;
+            break;
+        }
+
+        size_t frame_len;
+        while (!g_shutdown && extract_next_frame(&rb, frame, &frame_len) == 1) {
+            // The modem numbers its frames, so a jump shows how many are missing
+            int stamp = frame[6] | (frame[7] << 8);
+            if (last_stamp >= 0) skipped_count += (unsigned long) ((stamp - last_stamp - 1) & 0xFFFF);
+            last_stamp = stamp;
+            frame_count++;
+
+            if (write_frame(fifo_fd, frame, frame_len) < 0) return 0;
+        }
+
+        time_t now = time(NULL);
+        if (now - last_stats_time >= 10) {
+            LOGI("Statistics: frames=%lu, skipped=%lu", frame_count, skipped_count);
+            last_stats_time = now;
+        }
+
+        // The port can report that it is readable and then return nothing
+        if (n == 0 && (fds[0].revents & POLLIN)) usleep(2000);
     }
 
-    if (write(fifo_fd, &msg_length, sizeof(uint16_t)) != sizeof(uint16_t)) {
-        LOGE("Failed to write END message length: %s", strerror(errno));
-        return -1;
-    }
-
-    if (write(fifo_fd, filename, strlen(filename)) != (ssize_t)strlen(filename)) {
-        LOGE("Failed to write END filename: %s", strerror(errno));
-        return -1;
-    }
-
-    LOGI("Sent END_LOG_FILE: %s", filename);
-    return 0;
+    LOGI("Final statistics: frames=%lu, skipped=%lu", frame_count, skipped_count);
+    return ret;
 }
 
 /*
- * Main function
+ * Run one capture from start to stop. This is the child process.
+ */
+static int
+capture(const char *device_path, int fifo_fd)
+{
+    int device_fd = open_shannon_device(device_path);
+    if (device_fd < 0) return 1;
+
+    int ret = 1;
+    if (start_session(device_fd) == 0) ret = copy_frames(device_fd, fifo_fd) == 0 ? 0 : 1;
+
+    // Without this, the modem keeps producing messages that nothing reads
+    send_control_command(device_fd, 0x00, CONTROL_STOP, SESSION_KEY, sizeof(SESSION_KEY));
+    close(device_fd);
+    return ret;
+}
+
+/*
+ * The capture runs in a child process, so that the vendor service is restored even if the capture crashes.
  */
 int
 main(int argc, char **argv)
 {
-    int ret = 0;
-    const char *device_path = DEFAULT_DEVICE_PATH;
-    const char *fifo_path = NULL;
-    const char *config_file = NULL;
-
-    LOGI("Shannon Revealer v%s starting", SHANNON_REVEALER_VERSION);
-
-    // Parse command-line arguments
     if (argc < 3) {
         printf("Shannon Revealer v%s\n", SHANNON_REVEALER_VERSION);
         printf("Based on diag_revealer by Yuanjie Li, Jiayao Li, Ruihan Li\n\n");
         printf("Usage: %s <config_file> <fifo_path> [device_path]\n", argv[0]);
-        printf("  config_file:  Configuration file path (currently unused)\n");
+        printf("  config_file:  Not used, but kept so that the arguments match diag_revealer\n");
         printf("  fifo_path:    FIFO pipe path for output\n");
         printf("  device_path:  Shannon device path (default: %s)\n", DEFAULT_DEVICE_PATH);
-        printf("\n");
-        printf("Example:\n");
-        printf("  %s /dev/null /data/local/tmp/diag_revealer_fifo\n", argv[0]);
-        printf("  %s /dev/null /data/local/tmp/diag_revealer_fifo /dev/umts_ipc0\n", argv[0]);
         return 0;
     }
+    const char *fifo_path = argv[2];
+    const char *device_path = argc >= 4 ? argv[3] : DEFAULT_DEVICE_PATH;
 
-    config_file = argv[1];  // Currently unused, but accept for compatibility
-    fifo_path = argv[2];
+    LOGI("Shannon Revealer v%s starting", SHANNON_REVEALER_VERSION);
 
-    if (argc >= 4) {
-        device_path = argv[3];
+    // SA_RESTART is left out so that a signal interrupts poll
+    struct sigaction action = {.sa_handler = signal_handler};
+    sigaction(SIGINT, &action, NULL);
+    sigaction(SIGTERM, &action, NULL);
+    sigaction(SIGHUP, &action, NULL);
+    signal(SIGPIPE, SIG_IGN); // write returns an error instead
+
+    int fifo_fd = open_fifo(fifo_path);
+    if (fifo_fd < 0) {
+        dm_daemon_restore(); // An earlier process might have been killed before it could do this
+        return 1;
     }
 
-    LOGI("Config file: %s (ignored)", config_file);
-    LOGI("FIFO path: %s", fifo_path);
-    LOGI("Device path: %s", device_path);
+    // Hold these signals until sigwaitinfo, so that none is missed between the fork and the wait
+    sigset_t signals, original;
+    sigemptyset(&signals);
+    sigaddset(&signals, SIGINT);
+    sigaddset(&signals, SIGTERM);
+    sigaddset(&signals, SIGHUP);
+    sigaddset(&signals, SIGCHLD);
+    sigprocmask(SIG_BLOCK, &signals, &original);
 
-    // Setup signal handlers
-    if (signal(SIGINT, signal_handler) == SIG_ERR) {
-        LOGW("Failed to register SIGINT handler");
+    dm_daemon_pause();
+
+    pid_t parent = getpid();
+    pid_t child = fork();
+    if (child == 0) {
+        // Stop if the parent is killed, and take over restoring the service
+        prctl(PR_SET_PDEATHSIG, SIGTERM);
+        if (getppid() != parent) g_shutdown = 1;
+        sigprocmask(SIG_SETMASK, &original, NULL);
+
+        int ret = capture(device_path, fifo_fd);
+        if (getppid() != parent) dm_daemon_restore();
+        _exit(ret);
     }
-    if (signal(SIGTERM, signal_handler) == SIG_ERR) {
-        LOGW("Failed to register SIGTERM handler");
-    }
-    if (signal(SIGPIPE, signal_handler) == SIG_ERR) {
-        LOGW("Failed to register SIGPIPE handler");
-    }
 
-    // Open Shannon device
-    g_device_fd = open_shannon_device(device_path);
-    if (g_device_fd < 0) {
-        LOGE("Cannot open Shannon device, exiting");
-        return -1;
-    }
+    close(fifo_fd); // Only the child may hold this, otherwise the app does not notice when the child exits
 
-    // Initialize modem diagnostic mode
-    LOGI("Initializing Shannon modem diagnostic mode...");
-    if (initialize_shannon_modem(g_device_fd) < 0) {
-        LOGE("Modem initialization failed, exiting");
-        g_init_failure_count++;
-        close(g_device_fd);
-        return -1;
-    }
-    g_init_success_count++;
-    LOGI("Modem initialized successfully, ready to capture data");
-    LOGI("Initialization took %.1f ms", g_last_init_time_ms);
-
-    // Open FIFO for writing (blocks until reader opens)
-    LOGI("Opening FIFO: %s (will block until reader connects)", fifo_path);
-    g_fifo_fd = open(fifo_path, O_WRONLY);
-    if (g_fifo_fd < 0) {
-        LOGE("Failed to open FIFO %s: %s", fifo_path, strerror(errno));
-        close(g_device_fd);
-        return -1;
-    }
-    LOGI("FIFO opened successfully (fd=%d)", g_fifo_fd);
-
-    // Send START_LOG_FILE message
-    char start_filename[256];
-    snprintf(start_filename, sizeof(start_filename), "shannon_%ld.qmdl", time(NULL));
-    write_fifo_start_message(g_fifo_fd, start_filename);
-
-    // Initialize read buffer
-    ReadBuffer rb = {0};
-
-    // Statistics
-    unsigned long frame_count = 0;
-    unsigned long error_count = 0;
-    unsigned long bytes_read = 0;
-    time_t last_stats_time = time(NULL);
-
-    LOGI("Entering main loop");
-
-    // Main loop
-    while (!g_shutdown) {
-        // Read from device
-        ssize_t n = read_and_buffer(g_device_fd, &rb);
-        if (n < 0) {
-            LOGE("Read error, exiting");
-            ret = -1;
-            break;
-        }
-        if (n > 0) {
-            bytes_read += n;
-        }
-
-        // Extract and process frames
-        while (!g_shutdown) {
-            uint8_t frame[MAX_FRAME_SIZE];
-            size_t frame_len;
-
-            int extract_result = extract_next_frame(&rb, frame, &frame_len);
-
-            if (extract_result < 0) {
-                // Error
-                LOGE("Frame extraction error");
-                error_count++;
-                break;
-            } else if (extract_result == 0) {
-                // Need more data
-                break;
-            } else if (extract_result == 1) {
-                // Frame extracted successfully
-                frame_count++;
-
-                // Write to FIFO
-                if (write_to_fifo(g_fifo_fd, frame, frame_len) < 0) {
-                    LOGE("Failed to write frame to FIFO, exiting");
-                    ret = -1;
-                    g_shutdown = 1;
-                    break;
-                }
-
-                // Log frame details periodically
-                if (frame_count % 100 == 0) {
-                    uint8_t group = frame[9] & 0x1F;
-                    uint8_t command = frame[10];
-                    LOGD("Frame #%lu: len=%zu, group=0x%02x, cmd=0x%02x",
-                         frame_count, frame_len, group, command);
-                }
-            }
-        }
-
-        // Print statistics every 10 seconds
-        time_t now = time(NULL);
-        if (now - last_stats_time >= 10) {
-            LOGI("Statistics: frames=%lu, errors=%lu, bytes_read=%lu",
-                 frame_count, error_count, bytes_read);
-            last_stats_time = now;
-        }
-
-        // Sleep briefly to avoid busy-waiting when no data available
-        if (n == 0) {
-            usleep(10000);  // 10ms
+    int status = 0;
+    if (child < 0) {
+        LOGE("Could not start the capture process: %s", strerror(errno));
+        status = 1 << 8;
+    } else {
+        while (waitpid(child, &status, WNOHANG) == 0) {
+            int signo = sigwaitinfo(&signals, NULL);
+            if (signo > 0 && signo != SIGCHLD) kill(child, SIGTERM);
         }
     }
 
-    LOGI("Shutting down");
-
-    // Send END_LOG_FILE message
-    write_fifo_end_message(g_fifo_fd, start_filename);
-
-    // Print final statistics
-    LOGI("Final statistics: frames=%lu, errors=%lu, bytes_read=%lu",
-         frame_count, error_count, bytes_read);
-    LOGI("Initialization statistics: successes=%lu, failures=%lu, last_init_time=%.1f ms",
-         g_init_success_count, g_init_failure_count, g_last_init_time_ms);
-
-    // Cleanup
-    if (g_device_fd >= 0) {
-        close(g_device_fd);
-        LOGI("Shannon device closed");
-    }
-
-    if (g_fifo_fd >= 0) {
-        close(g_fifo_fd);
-        LOGI("FIFO closed");
-    }
-
-    LOGI("Shannon Revealer exiting with code %d", ret);
-    return ret;
+    dm_daemon_restore();
+    LOGI("Shannon Revealer exiting with status 0x%x", status);
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
 }

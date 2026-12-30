@@ -39,6 +39,13 @@
     <string name="searching_for_location">Searching for GPS …</string>
     <string name="low_gps_confidence">Low GPS Confidence</string>
     <string name="location_placeholder">Location:</string>
+    <string name="modem_status">Modem:</string>
+    <string name="modem_starting">Starting…</string>
+    <string name="modem_receiving">Receiving</string>
+    <string name="modem_no_messages">No messages</string>
+    <string name="modem_no_root">Root access needed</string>
+    <string name="modem_no_device">Modem not supported</string>
+    <string name="modem_failed">Could not read modem</string>
     <string name="records_logged">Records Processed:</string>
 
     <!-- User Preference Constants -->

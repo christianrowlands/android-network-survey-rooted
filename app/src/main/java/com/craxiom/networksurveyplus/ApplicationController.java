@@ -2,6 +2,8 @@ package com.craxiom.networksurveyplus;
 
 import android.app.Application;
 
+import androidx.appcompat.app.AppCompatDelegate;
+
 import timber.log.Timber;
 
 /**
@@ -16,6 +18,9 @@ public class ApplicationController extends Application
     public void onCreate()
     {
         super.onCreate();
+
+        // Force dark mode. Setting this in an activity makes Android create that activity twice.
+        AppCompatDelegate.setDefaultNightMode(AppCompatDelegate.MODE_NIGHT_YES);
 
         // If this is a debug apk, then we enable logging. If it is a release apk we don't want to
         // output any logs.

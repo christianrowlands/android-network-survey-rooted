@@ -2,17 +2,20 @@ package com.craxiom.networksurveyplus.vendor;
 
 import android.content.Context;
 
+import com.craxiom.networksurveyplus.CaptureStatus;
+import com.craxiom.networksurveyplus.Constants;
 import com.craxiom.networksurveyplus.GpsListener;
 import com.craxiom.networksurveyplus.parser.FrameParser;
 import com.craxiom.networksurveyplus.parser.ShannonFrameParser;
 import com.craxiom.networksurveyplus.processor.MessageProcessor;
 import com.craxiom.networksurveyplus.processor.ShannonMessageProcessor;
+import com.craxiom.networksurveyplus.revealer.BaseRevealerRunnable;
 import com.craxiom.networksurveyplus.revealer.ShannonRevealerRunnable;
 
 /**
  * Samsung Shannon modem vendor implementation.
  * Used by Samsung Galaxy S6+ devices and Google Pixel 6+ devices.
- * Uses /dev/umts_dm0 or /dev/umts_ipc0 device and shannon_revealer binary.
+ * Uses the /dev/umts_dm0 device and the shannon_revealer binary.
  */
 public class ShannonModemVendor extends BaseModemVendor
 {
@@ -31,14 +34,13 @@ public class ShannonModemVendor extends BaseModemVendor
     @Override
     public String[] getDevicePaths()
     {
-        // Shannon devices can be at either path
-        return new String[]{"/dev/umts_dm0", "/dev/umts_ipc0"};
+        return new String[]{Constants.SHANNON_DEVICE_PATH};
     }
 
     @Override
-    public Runnable createDaemonLauncher(Context context, String fifoPath)
+    public BaseRevealerRunnable createDaemonLauncher(Context context, String fifoPath, CaptureStatus captureStatus)
     {
-        return new ShannonRevealerRunnable(context, fifoPath);
+        return new ShannonRevealerRunnable(context, fifoPath, captureStatus);
     }
 
     @Override

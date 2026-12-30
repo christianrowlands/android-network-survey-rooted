@@ -1,5 +1,7 @@
 package com.craxiom.networksurveyplus.vendor;
 
+import com.craxiom.networksurveyplus.Constants;
+
 import java.io.File;
 
 import timber.log.Timber;
@@ -18,16 +20,15 @@ public class ModemVendorFactory
      */
     public static IModemVendor detectVendor()
     {
-        // Check Shannon devices first (more specific paths)
-        if (new File("/dev/umts_dm0").exists() ||
-                new File("/dev/umts_ipc0").exists())
+        // Only the diagnostic port counts. The other umts devices carry calls and data, so never open those.
+        if (new File(Constants.SHANNON_DEVICE_PATH).exists())
         {
             Timber.i("Detected Samsung Shannon modem");
             return new ShannonModemVendor();
         }
 
         // Check Qualcomm device
-        if (new File("/dev/diag").exists())
+        if (new File(Constants.QUALCOMM_DEVICE_PATH).exists())
         {
             Timber.i("Detected Qualcomm modem at /dev/diag");
             return new QualcommModemVendor();

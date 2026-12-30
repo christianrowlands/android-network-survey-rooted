@@ -2,9 +2,11 @@ package com.craxiom.networksurveyplus.vendor;
 
 import android.content.Context;
 
+import com.craxiom.networksurveyplus.CaptureStatus;
 import com.craxiom.networksurveyplus.GpsListener;
 import com.craxiom.networksurveyplus.parser.FrameParser;
 import com.craxiom.networksurveyplus.processor.MessageProcessor;
+import com.craxiom.networksurveyplus.revealer.BaseRevealerRunnable;
 
 /**
  * Interface for modem vendor implementations.
@@ -37,9 +39,10 @@ public interface IModemVendor
      *
      * @param context  The Android context
      * @param fifoPath The path to the FIFO pipe for communication
+     * @param captureStatus Told when the daemon starts, or why it can not
      * @return A runnable that launches the daemon
      */
-    Runnable createDaemonLauncher(Context context, String fifoPath);
+    BaseRevealerRunnable createDaemonLauncher(Context context, String fifoPath, CaptureStatus captureStatus);
 
     /**
      * Creates a vendor-specific frame parser.

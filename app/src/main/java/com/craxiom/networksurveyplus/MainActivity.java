@@ -25,7 +25,6 @@ import androidx.activity.EdgeToEdge;
 import androidx.annotation.RawRes;
 import androidx.appcompat.app.AlertDialog;
 import androidx.appcompat.app.AppCompatActivity;
-import androidx.appcompat.app.AppCompatDelegate;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
 import androidx.core.graphics.Insets;
@@ -64,6 +63,7 @@ public class MainActivity extends AppCompatActivity
 
     private QcdmService qcdmService;
     private QcdmServiceConnection qcdmServiceConnection;
+    private boolean isBoundToService = false;
 
     private MenuItem startStopPcapLoggingMenuItem;
 
@@ -77,7 +77,6 @@ public class MainActivity extends AppCompatActivity
     {
         super.onCreate(savedInstanceState);
 
-        AppCompatDelegate.setDefaultNightMode(AppCompatDelegate.MODE_NIGHT_YES); // Force Dark Mode
         EdgeToEdge.enable(this);
         setContentView(R.layout.activity_main);
         applySystemBarInsets();
@@ -135,18 +134,18 @@ public class MainActivity extends AppCompatActivity
     @Override
     protected void onPause()
     {
-        if (qcdmService != null)
+        // onServiceDisconnected is not called for a normal unbind, so the listener has to be removed here
+        if (qcdmService != null && homeViewModel != null) qcdmService.unregisterServiceStatusListener(homeViewModel);
+
+        // This activity can be paused before the service connects, so don't rely on qcdmService being set. Start requests
+        // are delivered in order, so this one is always handled after the request that started the service.
+        if (isBoundToService)
         {
             final Context applicationContext = getApplicationContext();
-
-            if (!qcdmService.isBeingUsed())
-            {
-                // We can safely shutdown the service since both logging and the connections are turned off
-                final Intent networkSurveyServiceIntent = new Intent(applicationContext, QcdmService.class);
-                stopService(networkSurveyServiceIntent);
-            }
-
+            startService(new Intent(applicationContext, QcdmService.class).putExtra(Constants.EXTRA_STOP_IF_UNUSED, true));
             applicationContext.unbindService(qcdmServiceConnection);
+            isBoundToService = false;
+            qcdmService = null;
         }
 
         super.onPause();
@@ -485,7 +484,9 @@ public class MainActivity extends AppCompatActivity
     private void togglePcapLogging(boolean enable)
     {
         new ToggleLoggingTask(() -> {
-            if (qcdmService != null) return qcdmService.togglePcapLogging(enable);
+            // This runs on a background thread, and onPause can clear the field at any time
+            final QcdmService service = qcdmService;
+            if (service != null) return service.togglePcapLogging(enable);
             return null;
         }, enabled -> {
             if (enabled == null) return getString(R.string.pcap_logging_toggle_failed);
@@ -531,6 +532,7 @@ public class MainActivity extends AppCompatActivity
         startService(startServiceIntent);
 
         final Intent serviceIntent = new Intent(applicationContext, QcdmService.class);
+        isBoundToService = true; // Even a failed bind needs to be unbound
         final boolean bound = applicationContext.bindService(serviceIntent, qcdmServiceConnection, Context.BIND_ABOVE_CLIENT);
         Timber.i("QcdmService bound in the MainActivity: %s", bound);
     }

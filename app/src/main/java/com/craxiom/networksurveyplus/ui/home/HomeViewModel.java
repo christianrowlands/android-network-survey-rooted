@@ -6,6 +6,7 @@ import androidx.lifecycle.LiveData;
 import androidx.lifecycle.MutableLiveData;
 import androidx.lifecycle.ViewModel;
 
+import com.craxiom.networksurveyplus.CaptureStatus;
 import com.craxiom.networksurveyplus.IServiceStatusListener;
 import com.craxiom.networksurveyplus.ServiceStatusMessage;
 
@@ -18,13 +19,19 @@ import timber.log.Timber;
 public class HomeViewModel extends ViewModel implements IServiceStatusListener
 {
     private final MutableLiveData<Location> location = new MutableLiveData<>();
-    private final MutableLiveData<Integer> recordCount = new MutableLiveData<>();
+    private final MutableLiveData<Integer> recordCount = new MutableLiveData<>(0);
     private final MutableLiveData<ServiceStatusMessage.LocationProviderStatus> providerStatus = new MutableLiveData<>();
+    private final MutableLiveData<CaptureStatus.State> captureState = new MutableLiveData<>();
     private final MutableLiveData<String> appVersion = new MutableLiveData<>();
 
     public LiveData<Location> getLocation()
     {
         return location;
+    }
+
+    public LiveData<CaptureStatus.State> getCaptureState()
+    {
+        return captureState;
     }
 
     public LiveData<Integer> getRecordCount()
@@ -52,6 +59,10 @@ public class HomeViewModel extends ViewModel implements IServiceStatusListener
 
             case ServiceStatusMessage.SERVICE_GPS_LOCATION_PROVIDER_STATUS:
                 providerStatus.postValue((ServiceStatusMessage.LocationProviderStatus) serviceMessage.data);
+                break;
+
+            case ServiceStatusMessage.SERVICE_CAPTURE_STATE:
+                captureState.postValue((CaptureStatus.State) serviceMessage.data);
                 break;
 
             default:

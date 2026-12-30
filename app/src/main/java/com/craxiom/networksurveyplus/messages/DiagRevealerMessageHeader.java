@@ -51,8 +51,9 @@ public class DiagRevealerMessageHeader
                 return null;
             }
 
-            final short messageType = ParserUtils.getShort(headerBytes, 0, java.nio.ByteOrder.LITTLE_ENDIAN);
-            final short messageLength = ParserUtils.getShort(headerBytes, 2, java.nio.ByteOrder.LITTLE_ENDIAN);
+            // Both fields are unsigned, so mask them to keep messages of 32 KB or more from having a negative length
+            final int messageType = ParserUtils.getShort(headerBytes, 0, java.nio.ByteOrder.LITTLE_ENDIAN) & 0xFFFF;
+            final int messageLength = ParserUtils.getShort(headerBytes, 2, java.nio.ByteOrder.LITTLE_ENDIAN) & 0xFFFF;
 
             return new DiagRevealerMessageHeader(messageType, messageLength);
         } catch (Exception e)

@@ -5,11 +5,18 @@ import com.craxiom.networksurveyplus.parser.FrameParser;
 import com.craxiom.networksurveyplus.processor.MessageProcessor;
 import com.craxiom.networksurveyplus.util.ParserUtils;
 
+import android.os.SystemClock;
+
 import java.io.BufferedInputStream;
+import java.io.EOFException;
+import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileNotFoundException;
 import java.io.IOException;
+import java.io.RandomAccessFile;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 import timber.log.Timber;
 
@@ -22,10 +29,15 @@ import timber.log.Timber;
  */
 public class FifoReadRunnable implements Runnable
 {
+    private static final int UNBLOCK_ATTEMPTS = 20;
+    private static final long UNBLOCK_INTERVAL_MS = 100;
+
     private final String fifoPipeName;
     private final FrameParser frameParser;
     private final MessageProcessor messageProcessor;
+    private final CaptureStatus captureStatus;
 
+    private final CountDownLatch finishedLatch = new CountDownLatch(1);
     private volatile boolean done = false;
 
     /**
@@ -34,31 +46,50 @@ public class FifoReadRunnable implements Runnable
      * @param fifoPipeName     The absolute path to the FIFO named pipe file.
      * @param frameParser      The frame parser that will extract frames from revealer messages.
      * @param messageProcessor The message processor that will convert frames to PCAP messages.
+     * @param captureStatus    Told about each message that arrives from the modem.
      */
-    public FifoReadRunnable(String fifoPipeName, FrameParser frameParser, MessageProcessor messageProcessor)
+    public FifoReadRunnable(String fifoPipeName, FrameParser frameParser, MessageProcessor messageProcessor, CaptureStatus captureStatus)
     {
         this.fifoPipeName = fifoPipeName;
         this.frameParser = frameParser;
         this.messageProcessor = messageProcessor;
+        this.captureStatus = captureStatus;
     }
 
     @Override
     public void run()
     {
-        readFifoQueue();
+        try
+        {
+            // The end of the stream means the revealer exited, so wait for it to be restarted
+            while (!done && readUntilRevealerExits()) Timber.i("The revealer closed the FIFO");
+        } finally
+        {
+            finishedLatch.countDown();
+        }
     }
 
     /**
-     * Tell this runnable that it needs to wrap up its work and shutdown.
+     * Tell this runnable that it needs to wrap up its work and shutdown. This method does not block.
      */
     public void shutdown()
     {
         done = true;
+
+        final Thread unblockThread = new Thread(this::unblockReader, "FifoUnblock");
+        unblockThread.setDaemon(true);
+        unblockThread.start();
     }
 
-    private void readFifoQueue()
+    /**
+     * Opens the FIFO, which blocks until a revealer opens the other end, and then processes messages until the revealer
+     * closes it.
+     *
+     * @return True if reading can be tried again, or false if the FIFO can't be used.
+     */
+    private boolean readUntilRevealerExits()
     {
-        Timber.i("Starting the FIFO Reader");
+        Timber.i("Waiting for a revealer to open the FIFO");
 
         try (final FileInputStream fileInputStream = new FileInputStream(fifoPipeName);
              final BufferedInputStream bufferedInputStream = new BufferedInputStream(fileInputStream))
@@ -67,15 +98,45 @@ public class FifoReadRunnable implements Runnable
             {
                 notifyMessageProcessor(ParserUtils.getNextDiagRevealerMessage(bufferedInputStream));
             }
+        } catch (EOFException e)
+        {
+            return true;
         } catch (FileNotFoundException e)
         {
-            Timber.e(e, "Could not find the named pipe %s", fifoPipeName);
+            Timber.e(e, "Could not open the named pipe %s", fifoPipeName);
         } catch (IOException e)
         {
             Timber.e(e, "An IO error occurred when reading from the diag pipe");
         } catch (Exception e)
         {
             Timber.e(e, "Caught an unexpected exception when trying to read from the FIFO diag revealer queue");
+        }
+
+        return false;
+    }
+
+    /**
+     * Opening a FIFO for reading blocks until something opens it for writing. If no revealer is running, the reader
+     * would wait forever and then take messages away from the next reader. Briefly opening the FIFO here releases it.
+     * This is repeated because the reader might not have reached the open call yet.
+     */
+    private void unblockReader()
+    {
+        try
+        {
+            for (int i = 0; i < UNBLOCK_ATTEMPTS && !finishedLatch.await(UNBLOCK_INTERVAL_MS, TimeUnit.MILLISECONDS); i++)
+            {
+                if (!new File(fifoPipeName).exists()) return;
+
+                // Opening for reading and writing never blocks, unlike opening for writing only
+                new RandomAccessFile(fifoPipeName, "rw").close();
+            }
+        } catch (InterruptedException e)
+        {
+            Thread.currentThread().interrupt();
+        } catch (IOException e)
+        {
+            Timber.w(e, "Could not unblock the FIFO reader");
         }
     }
 
@@ -89,7 +150,8 @@ public class FifoReadRunnable implements Runnable
      */
     private void notifyMessageProcessor(DiagRevealerMessage message)
     {
-        if (message == null)
+        // The messages that mark the start or end of a log file have no payload
+        if (message == null || message.payload == null)
         {
             return;
         }
@@ -104,6 +166,7 @@ public class FifoReadRunnable implements Runnable
             {
                 if (frameParser.validateFrame(frame))
                 {
+                    if (frameParser.isModemMessage(frame)) captureStatus.onModemMessage(SystemClock.elapsedRealtime());
                     messageProcessor.onFrame(frame);
                 } else
                 {

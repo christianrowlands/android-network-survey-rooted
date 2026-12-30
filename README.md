@@ -65,17 +65,17 @@ this app reads from that FIFO queue and consumes the QCDM messages.
 
 The Diag Revealer application source code was pulled from the MobileInsight Android app source code.
 
-To make things easy, the full compiled binary of the Diag Revealer app is included in this repo. Eventually, we will 
-make the gradle build script compile the Diag Revealer binary, but for now it is included in the repo. If you want to 
-make changes to the Diag Revealer C application, you can do so and then compile it using the following steps:
+Phones with a Samsung Shannon modem (such as the Pixel 6) use a second native application, Shannon Revealer 
+(`app/jni/shannon_revealer.c`), which reads from `/dev/umts_dm0` instead. Gradle compiles it with CMake as part of the 
+normal build, so the only requirement is to have the NDK and CMake versions from `app/build.gradle` installed (the 
+Android Gradle Plugin installs them automatically if the SDK licenses are accepted).
 
- 1) `cd app`
- 1) `ndk-build`
- 1)  Add the `.so` extension to the output file (probably something like `libs/arm64-v8a/diag_revealer` to `libs/arm64-v8a/libdiag_revealer.so`)
- 
-The reason the file needs to have the `.so` extension is that Android only unpacks the native application if it is a 
-shared library instead of just a regular executable. At some point it would be nice to investigate if we can get around
-this and leave off the .so extension since it is misleading.
+The Diag Revealer source is also compiled during the build to make sure that it still builds, but the app ships the 
+binary that is included in this repo at `app/libs/arm64-v8a/libdiag_revealer.so`. If you change `app/jni/diag_revealer.c`, 
+that file needs to be replaced with a new build.
+
+The reason the files have the `.so` extension is that Android only unpacks a native application if it looks like a 
+shared library instead of just a regular executable.
 
 
 ### Prerequisites

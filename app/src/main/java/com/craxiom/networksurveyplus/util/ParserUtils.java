@@ -5,9 +5,11 @@ import android.location.Location;
 import com.craxiom.networksurveyplus.messages.DiagRevealerMessage;
 import com.craxiom.networksurveyplus.messages.DiagRevealerMessageHeader;
 import com.craxiom.networksurveyplus.messages.QcdmMessage;
+import com.google.common.io.ByteStreams;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.ByteBuffer;
@@ -142,14 +144,18 @@ public class ParserUtils
      *
      * @param inputStream The input stream that is reading from the FIFO pipe. It is highly recommended to use a buffered
      *                    input stream when reading from a file to prevent excessive disk read operations.
-     * @return The next Diag Revealer message that is found in the input stream, or null if something goes wrong.
-     * @throws IOException if an error occurs when trying to read from the provided input stream.
+     * @return The next Diag Revealer message that is found in the input stream, or null if that message is malformed.
+     * @throws EOFException if the input stream ends, which includes ending partway through a message.
+     * @throws IOException  if an error occurs when trying to read from the provided input stream.
      */
     public static DiagRevealerMessage getNextDiagRevealerMessage(InputStream inputStream) throws IOException
     {
         final byte[] headerBytes = new byte[4];
-        while ((inputStream.read(headerBytes)) != -1)
+        while (true)
         {
+            // A single read from a pipe can return fewer bytes than requested, so always read until the buffer is full
+            ByteStreams.readFully(inputStream, headerBytes);
+
             final DiagRevealerMessageHeader header = DiagRevealerMessageHeader.parseDiagRevealerMessageHeader(headerBytes);
             if (header == null || header.messageType < 1 || 3 < header.messageType || header.messageLength < 1)
             {
@@ -159,18 +165,10 @@ public class ParserUtils
             }
 
             final byte[] messageBytes = new byte[header.messageLength];
-
-            final int bytesRead = inputStream.read(messageBytes);
-            if (bytesRead != messageBytes.length)
-            {
-                Timber.e("Could not get the correct number of bytes from the FIFO diag revealer queue; bytesRead=%d, expectedLength=%d", bytesRead, messageBytes.length);
-                return null;
-            }
+            ByteStreams.readFully(inputStream, messageBytes);
 
             return DiagRevealerMessage.parseDiagRevealerMessage(messageBytes, header);
         }
-
-        return null;
     }
 
     /**

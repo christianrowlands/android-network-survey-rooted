@@ -74,12 +74,7 @@ public class ShannonMessageProcessor implements MessageProcessor
                 }
 
                 recordsProcessed++;
-
-                // Notify service status listeners every 100 records
-                if (recordsProcessed % 100 == 0)
-                {
-                    notifyStatusListeners();
-                }
+                notifyStatusListeners();
             }
         } catch (Exception e)
         {
@@ -215,11 +210,12 @@ public class ShannonMessageProcessor implements MessageProcessor
     @Override
     public boolean isBeingUsed()
     {
-        return !messageListeners.isEmpty() || !serviceListeners.isEmpty();
+        // The status listeners only display counts, so they are not a reason to keep capturing
+        return !messageListeners.isEmpty();
     }
 
     /**
-     * Notify all the listeners of the updated status if the proper amount of time has passed since the last notification.
+     * Notify all the listeners of the new record count.
      */
     private void notifyStatusListeners()
     {

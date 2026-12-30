@@ -27,4 +27,13 @@ public interface FrameParser
      * @return True if frame is valid, false otherwise
      */
     boolean validateFrame(byte[] frame);
+
+    /**
+     * Tells apart the messages that the modem logs from its answers to the commands that set up the logging. The answers
+     * do not prove that logging works.
+     *
+     * @param frame A valid frame.
+     * @return True if the frame holds a logged message.
+     */
+    boolean isModemMessage(byte[] frame);
 }

@@ -3,7 +3,6 @@ package com.craxiom.networksurveyplus;
 import android.Manifest;
 import android.annotation.SuppressLint;
 import android.app.Notification;
-import android.app.PendingIntent;
 import android.app.Service;
 import android.content.BroadcastReceiver;
 import android.content.Context;
@@ -18,10 +17,14 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.IBinder;
+import android.os.Looper;
+import android.os.SystemClock;
 import android.provider.Settings;
+import android.system.ErrnoException;
+import android.system.Os;
+import android.system.OsConstants;
 
 import androidx.core.app.ActivityCompat;
-import androidx.core.app.NotificationCompat;
 import androidx.core.app.ServiceCompat;
 import androidx.preference.PreferenceManager;
 
@@ -34,17 +37,13 @@ import com.craxiom.mqttlibrary.ui.AConnectionFragment;
 import com.craxiom.networksurveyplus.mqtt.QcdmMqttConnection;
 import com.craxiom.networksurveyplus.parser.FrameParser;
 import com.craxiom.networksurveyplus.processor.MessageProcessor;
-import com.craxiom.networksurveyplus.revealer.DiagRevealerRunnable;
-import com.craxiom.networksurveyplus.revealer.ShannonRevealerRunnable;
+import com.craxiom.networksurveyplus.revealer.BaseRevealerRunnable;
 import com.craxiom.networksurveyplus.util.PreferenceUtils;
 import com.craxiom.networksurveyplus.vendor.IModemVendor;
 import com.craxiom.networksurveyplus.vendor.ModemVendorFactory;
-import com.google.common.io.ByteStreams;
 
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.nio.file.Paths;
-import java.nio.file.attribute.BasicFileAttributes;
+import java.util.Set;
+import java.util.concurrent.CopyOnWriteArraySet;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import timber.log.Timber;
@@ -58,6 +57,7 @@ import timber.log.Timber;
 public class QcdmService extends Service implements IConnectionStateListener, SharedPreferences.OnSharedPreferenceChangeListener, IMqttService
 {
     public static final int LOCATION_REFRESH_RATE = 4_000;
+    private static final long CAPTURE_STATE_INTERVAL_MS = 1_000;
 
     private final AtomicBoolean pcapLoggingEnabled = new AtomicBoolean(false);
 
@@ -73,7 +73,11 @@ public class QcdmService extends Service implements IConnectionStateListener, Sh
     private boolean locationUpdatesRequested = false;
     private BroadcastReceiver managedConfigurationListener;
     private FifoReadRunnable fifoReadRunnable;
-    private Runnable revealerRunnable;
+    private final CaptureStatus captureStatus = new CaptureStatus(SystemClock.elapsedRealtime());
+    private final Handler captureStatusHandler = new Handler(Looper.getMainLooper());
+    private final Set<IServiceStatusListener> captureStateListeners = new CopyOnWriteArraySet<>();
+    private CaptureStatus.State reportedCaptureState;
+    private BaseRevealerRunnable revealerRunnable;
 
     // Vendor abstraction components
     private IModemVendor modemVendor;
@@ -121,6 +125,16 @@ public class QcdmService extends Service implements IConnectionStateListener, Sh
     @Override
     public int onStartCommand(Intent intent, int flags, int startId)
     {
+        if (intent.getBooleanExtra(Constants.EXTRA_STOP_IF_UNUSED, false))
+        {
+            if (!isBeingUsed())
+            {
+                Timber.i("Stopping the QCDM Service because nothing is using it");
+                stopSelf(startId); // Does nothing if the UI has already started this service again
+            }
+            return START_REDELIVER_INTENT;
+        }
+
         // The location permission might have been granted after this service was created
         initializeLocationListener();
 
@@ -159,21 +173,12 @@ public class QcdmService extends Service implements IConnectionStateListener, Sh
 
         removeLocationListener();
 
-        if (revealerRunnable != null)
-        {
-            if (revealerRunnable instanceof DiagRevealerRunnable)
-            {
-                ((DiagRevealerRunnable) revealerRunnable).shutdown();
-            }
-            else if (revealerRunnable instanceof ShannonRevealerRunnable)
-            {
-                ((ShannonRevealerRunnable) revealerRunnable).shutdown();
-            }
-        }
+        captureStatusHandler.removeCallbacksAndMessages(null);
+        if (revealerRunnable != null) revealerRunnable.shutdown();
         diagHandlerThread.quitSafely();
         diagHandler = null;
 
-        fifoReadRunnable.shutdown();
+        if (fifoReadRunnable != null) fifoReadRunnable.shutdown();
         fifoReadHandlerThread.quitSafely();
         fifoReadHandler = null;
 
@@ -208,6 +213,12 @@ public class QcdmService extends Service implements IConnectionStateListener, Sh
      */
     public void registerServiceStatusListener(IServiceStatusListener listener)
     {
+        captureStateListeners.add(listener);
+        if (reportedCaptureState != null)
+        {
+            listener.onServiceStatusMessage(new ServiceStatusMessage(ServiceStatusMessage.SERVICE_CAPTURE_STATE, reportedCaptureState));
+        }
+
         if (gpsListener != null)
         {
             gpsListener.registerLocationUpdatesListener(listener);
@@ -224,6 +235,8 @@ public class QcdmService extends Service implements IConnectionStateListener, Sh
      */
     public void unregisterServiceStatusListener(IServiceStatusListener listener)
     {
+        captureStateListeners.remove(listener);
+
         if (gpsListener != null)
         {
             gpsListener.unregisterLocationUpdatesListener(listener);
@@ -411,12 +424,13 @@ public class QcdmService extends Service implements IConnectionStateListener, Sh
         createNamedPipe(fifoPipeName);
 
         // Create FIFO read runnable (now vendor-agnostic)
-        fifoReadRunnable = new FifoReadRunnable(fifoPipeName, frameParser, messageProcessor);
+        fifoReadRunnable = new FifoReadRunnable(fifoPipeName, frameParser, messageProcessor, captureStatus);
         fifoReadHandler.post(fifoReadRunnable);
 
         // Launch vendor-specific daemon
-        revealerRunnable = modemVendor.createDaemonLauncher(applicationContext, fifoPipeName);
+        revealerRunnable = modemVendor.createDaemonLauncher(applicationContext, fifoPipeName, captureStatus);
         diagHandler.post(revealerRunnable);
+        captureStatusHandler.post(this::reportCaptureState);
 
         // Initialize PCAP writer
         if (qcdmPcapWriter == null)
@@ -429,6 +443,24 @@ public class QcdmService extends Service implements IConnectionStateListener, Sh
                 Timber.e(e, "Could not create the QCDM PCAP writer");
             }
         }
+    }
+
+    /**
+     * Tells the listeners when the capture state changes. This is polled because the state also changes when nothing
+     * happens, such as when the modem goes quiet.
+     */
+    private void reportCaptureState()
+    {
+        final CaptureStatus.State state = captureStatus.getState(SystemClock.elapsedRealtime());
+        if (state != reportedCaptureState)
+        {
+            Timber.i("The capture state changed from %s to %s", reportedCaptureState, state);
+            reportedCaptureState = state;
+            final ServiceStatusMessage message = new ServiceStatusMessage(ServiceStatusMessage.SERVICE_CAPTURE_STATE, state);
+            captureStateListeners.forEach(listener -> listener.onServiceStatusMessage(message));
+        }
+
+        captureStatusHandler.postDelayed(this::reportCaptureState, CAPTURE_STATE_INTERVAL_MS);
     }
 
     /**
@@ -508,45 +540,20 @@ public class QcdmService extends Service implements IConnectionStateListener, Sh
     }
 
     /**
-     * Create the named pipe that is used as a FIFO queue. This queue is where the binary output
-     * from the diag port is sent.
+     * Create the named pipe that is used as a FIFO queue. This queue is where the binary output from the modem is sent.
+     * The pipe is in this app's own directory, so creating it does not need root.
      *
-     * @param fifoPipeName THe name of the pipe to create.
-     * @return True if the FIFO queue was created or already existed, false if it could not be created.
+     * @param fifoPipeName The name of the pipe to create.
      */
-    private boolean createNamedPipe(String fifoPipeName)
+    private void createNamedPipe(String fifoPipeName)
     {
-        boolean status = false;
-        final String[] namedPipeCommand = {"su", "-c", "exec mknod -m=rw " + fifoPipeName + " p"};
-
         try
         {
-            Path path = Paths.get(fifoPipeName);
-            if (Files.exists(path) &&
-                    Files.readAttributes(path, BasicFileAttributes.class).isOther())
-            {
-                status = true; // named pipe already exists
-            } else
-            {
-
-                final Process process = new ProcessBuilder(namedPipeCommand).redirectError(ProcessBuilder.Redirect.PIPE).start();
-                final int exitValue = process.waitFor();
-
-                if (exitValue != 0)
-                {
-                    Timber.e("exit value of creating the named pipe: %s", exitValue);
-                    Timber.e("mknod ERROR: %s", new String(ByteStreams.toByteArray(process.getErrorStream())));
-                } else
-                {
-                    status = true;
-                    Timber.d("Successfully ran the mknod command to create the named pipe");
-                }
-            }
-        } catch (Exception e)
+            Os.mkfifo(fifoPipeName, OsConstants.S_IRUSR | OsConstants.S_IWUSR);
+        } catch (ErrnoException e)
         {
-            Timber.e(e, "Could not execute the mknod command to create the named pipe");
+            if (e.errno != OsConstants.EEXIST) Timber.e(e, "Could not create the named pipe %s", fifoPipeName);
         }
-        return status;
     }
 
     /**
@@ -555,74 +562,8 @@ public class QcdmService extends Service implements IConnectionStateListener, Sh
      */
     private void updateServiceNotification()
     {
-        ServiceCompat.startForeground(this, Constants.LOGGING_NOTIFICATION_ID, buildNotification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION);
-    }
-
-    /**
-     * Creates a new {@link Notification} based on the current state of this service.  The returned notification can
-     * then be passed on to the Android system.
-     *
-     * @return A {@link Notification} that represents the current state of this service (e.g. if logging is enabled).
-     */
-    private Notification buildNotification()
-    {
-        final boolean logging = pcapLoggingEnabled.get();
-        final ConnectionState connectionState = qcdmMqttConnection.getConnectionState();
-        final boolean mqttConnectionActive = connectionState == ConnectionState.CONNECTED || connectionState == ConnectionState.CONNECTING;
-        final CharSequence notificationTitle = getText(R.string.network_survey_notification_title);
-        final String notificationText = getNotificationText(logging, mqttConnectionActive, connectionState);
-
-        final Intent notificationIntent = new Intent(this, MainActivity.class);
-        final PendingIntent pendingIntent = PendingIntent.getActivity(this, 0, notificationIntent, PendingIntent.FLAG_IMMUTABLE);
-
-        final NotificationCompat.Builder builder = new NotificationCompat.Builder(this, Constants.NOTIFICATION_CHANNEL_ID)
-                .setContentTitle(notificationTitle)
-                .setOngoing(true)
-                .setSmallIcon(mqttConnectionActive ? R.drawable.ic_cloud_connection : (logging ? R.drawable.ic_logging_thick : R.drawable.ic_plus))
-                .setContentIntent(pendingIntent)
-                .setTicker(notificationTitle)
-                .setContentText(notificationText)
-                .setStyle(new NotificationCompat.BigTextStyle().bigText(notificationText));
-
-        if (connectionState == ConnectionState.CONNECTING)
-        {
-            builder.setColor(getResources().getColor(R.color.connectionStatusConnecting, null));
-            builder.setColorized(true);
-        }
-
-        return builder.build();
-    }
-
-    /**
-     * Gets the text to use for the Network Survey Service Notification.
-     *
-     * @param logging              True if logging is active, false if disabled.
-     * @param mqttConnectionActive True if the MQTT connection is either in a connected or reconnecting state.
-     * @param connectionState      The actual connection state of the MQTT broker connection.
-     * @return The text that can be added to the service notification.
-     * @since 0.1.1
-     */
-    private String getNotificationText(boolean logging, boolean mqttConnectionActive, ConnectionState connectionState)
-    {
-        String notificationText = "";
-
-        if (logging)
-        {
-            notificationText = String.valueOf(getText(R.string.logging_notification_text)) + (mqttConnectionActive ? getText(R.string.and) : "");
-        }
-
-        switch (connectionState)
-        {
-            case CONNECTED:
-                notificationText += getText(R.string.mqtt_connection_notification_text);
-                break;
-            case CONNECTING:
-                notificationText += getText(R.string.mqtt_reconnecting_notification_text);
-                break;
-            default:
-        }
-
-        return notificationText;
+        final Notification notification = ServiceNotification.build(this, pcapLoggingEnabled.get(), qcdmMqttConnection.getConnectionState());
+        ServiceCompat.startForeground(this, Constants.LOGGING_NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION);
     }
 
     /**

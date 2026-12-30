@@ -21,6 +21,7 @@ public class ShannonFrameParser implements FrameParser
 
     private static final byte SHANNON_START_MARKER = 0x7F;
     private static final byte SHANNON_END_MARKER = 0x7E;
+    private static final int CONTROL_GROUP = 0;
     private static final int MIN_FRAME_SIZE = 16; // 0x7F + 14 bytes header + 0x7E
 
     @Override
@@ -100,6 +101,12 @@ public class ShannonFrameParser implements FrameParser
         }
 
         return true;
+    }
+
+    @Override
+    public boolean isModemMessage(byte[] frame)
+    {
+        return (frame[9] & 0x1F) != CONTROL_GROUP;
     }
 
     /**

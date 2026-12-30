@@ -20,6 +20,7 @@ import androidx.fragment.app.Fragment;
 import androidx.lifecycle.LifecycleOwner;
 import androidx.lifecycle.ViewModelProvider;
 
+import com.craxiom.networksurveyplus.CaptureStatus;
 import com.craxiom.networksurveyplus.R;
 import com.craxiom.networksurveyplus.ServiceStatusMessage;
 import com.craxiom.networksurveyplus.databinding.FragmentHomeBinding;
@@ -56,6 +57,8 @@ public class HomeFragment extends Fragment
                 recordCount -> binding.tvRecordCount.setText(String.format(Locale.US, "%d", recordCount)));
         homeViewModel.getProviderStatus().observe(viewLifecycleOwner, this::updateLocationProviderStatus);
 
+        homeViewModel.getCaptureState().observe(viewLifecycleOwner, this::updateCaptureState);
+
         homeViewModel.getAppVersion().observe(viewLifecycleOwner, versionName -> binding.appVersionName.setText(getString(R.string.app_version, versionName)));
 
         setAppVersionNumber();
@@ -82,6 +85,7 @@ public class HomeFragment extends Fragment
         homeViewModel.getLocation().removeObservers(viewLifecycleOwner);
         homeViewModel.getRecordCount().removeObservers(viewLifecycleOwner);
         homeViewModel.getProviderStatus().removeObservers(viewLifecycleOwner);
+        homeViewModel.getCaptureState().removeObservers(viewLifecycleOwner);
 
         super.onDestroyView();
     }
@@ -214,6 +218,46 @@ public class HomeFragment extends Fragment
                 tvLocation.setTextColor(getResources().getColor(R.color.connectionStatusConnecting, null));
                 break;
         }
+    }
+
+    /**
+     * Shows whether messages are arriving from the modem, and if not, why.
+     */
+    private void updateCaptureState(CaptureStatus.State state)
+    {
+        final int text;
+        final int color;
+
+        switch (state)
+        {
+            case RECEIVING:
+                text = R.string.modem_receiving;
+                color = R.color.connectionStatusConnected;
+                break;
+            case NO_MESSAGES:
+                text = R.string.modem_no_messages;
+                color = R.color.connectionStatusConnecting;
+                break;
+            case NO_ROOT:
+                text = R.string.modem_no_root;
+                color = R.color.connectionStatusDisconnected;
+                break;
+            case NO_DEVICE:
+                text = R.string.modem_no_device;
+                color = R.color.connectionStatusDisconnected;
+                break;
+            case FAILED:
+                text = R.string.modem_failed;
+                color = R.color.connectionStatusDisconnected;
+                break;
+            default:
+                text = R.string.modem_starting;
+                color = R.color.connectionStatusConnecting;
+                break;
+        }
+
+        binding.tvModemStatus.setText(text);
+        binding.tvModemStatus.setTextColor(getResources().getColor(color, null));
     }
 
     /**

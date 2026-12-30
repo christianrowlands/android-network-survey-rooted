@@ -1,5 +1,6 @@
 package com.craxiom.networksurveyplus.parser;
 
+import com.craxiom.networksurveyplus.messages.DiagCommand;
 import com.craxiom.networksurveyplus.messages.DiagRevealerMessage;
 import com.craxiom.networksurveyplus.messages.QcdmMessage;
 import com.craxiom.networksurveyplus.util.ParserUtils;
@@ -8,6 +9,7 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.List;
@@ -43,6 +45,14 @@ public class QcdmFrameParser implements FrameParser
         }
 
         return frames;
+    }
+
+    @Override
+    public boolean isModemMessage(byte[] frame)
+    {
+        final boolean hasQcdmPrefix = frame.length > 8
+                && ByteBuffer.wrap(QcdmMessage.QCDM_PREFIX).equals(ByteBuffer.wrap(frame, 0, 4));
+        return frame[hasQcdmPrefix ? 8 : 0] == DiagCommand.DIAG_LOG_F;
     }
 
     @Override
